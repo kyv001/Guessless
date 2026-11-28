@@ -7,6 +7,9 @@
 关键约束：
 - 引擎的 ``reveal_at`` 在困难棋盘上可能阻塞数秒，因此一律放到 daemon 线程执行，
   主线程只用 ``after`` 轮询结果，绝不读取正在被修改的棋盘；
+- 为了把求解耗时挪出点击瞬间，每次落子结算后立刻在后台预求解新盘面，
+  下一次点击直接用 ``skip_solve=True`` 复用缓存；预求解只读棋盘，
+  期间仍可正常插旗，但点击会先挂起、等预求解完成后再结算；
 - 只依赖标准库与 tkinter，不引入第三方库。
 """
 
@@ -125,13 +128,17 @@ class AnalysedMinesweeper(Minesweeper):
         self.last_decision: tuple[Position, SolveResult | None] | None = None
         self._reveal_position: Position | None = None
 
-    def reveal_at(self, position: Position) -> None:
+    def reveal_at(self, position: Position, skip_solve: bool = False) -> None:
         self._reveal_position = position
-        super().reveal_at(position)
+        if skip_solve and self.last_solve_result is not None:
+            # 复用预求解结果时不会经过 solve()，先把这次点击的决策快照记下来
+            self.last_decision = (position, self.last_solve_result)
+        super().reveal_at(position, skip_solve=skip_solve)
 
-    def solve(self) -> SolveResult | None:
+    def solve(self, record: bool = True) -> SolveResult | None:
         result = super().solve()
-        if self._reveal_position is not None:
+        # 预求解 / 提示不是一次点击的决策，不能覆盖爆炸复盘用的快照
+        if record and self._reveal_position is not None:
             self.last_decision = (self._reveal_position, result)
         return result
 
@@ -333,7 +340,7 @@ class GuesslessApp:
         self._ui_family = tkfont.nametofont("TkDefaultFont", root=root).actual("family") or "Sans"
         self._mono_family = tkfont.nametofont("TkFixedFont", root=root).actual("family") or "Courier"
         self.difficulty = DIFFICULTY_BY_KEY.get(difficulty, DIFFICULTIES[1])
-        self.game: Minesweeper | None = None
+        self.game: AnalysedMinesweeper | None = None
         self.flag_mode = self.over = self.won = self.lost = False
         self.busy = False
         self.final_elapsed: float | None = None
@@ -350,6 +357,8 @@ class GuesslessApp:
         self._press_cell: Position | None = None
         self._press_time = self._thinking_index = 0.0
         self._active_click: Position | None = None
+        self._prefetching = False  # 后台是否正在为下一次点击预求解
+        self._pending_click: Position | None = None  # 预求解期间被挂起的点击
         self._after_timer: str | None = None
         self._after_redraw: str | None = None
         self._after_poll: str | None = None
@@ -502,6 +511,9 @@ class GuesslessApp:
         self.epoch += 1  # 旧线程的结果一律作废
         if self.busy:
             self._set_busy(False)
+        # 旧局面的预求解线程可能还在跑，它的结果会因 epoch 不符被丢弃
+        self._prefetching = False
+        self._pending_click = None
         self._cancel_after("_after_poll")
         self.game = AnalysedMinesweeper(Size(self.difficulty.cols, self.difficulty.rows),
                                         self.difficulty.mines)
@@ -610,17 +622,32 @@ class GuesslessApp:
         game = self.game
         if game is None:
             return
-        epoch, results = self.epoch, self._results
         self._active_click = cell
         self._revealed_before = self._revealed_count()
-        self._set_busy(True)
+        if self._prefetching:
+            # 上一次点击后的预求解还没结束：先挂起这次点击，
+            # 等它把结果交回来后再直接复用，避免再跑一遍求解
+            self._pending_click = cell
+            if not self.busy:
+                self._set_busy(True)
+            return
+        # 上一次落子后已经把当前盘面解出来了，这次点击无需再求解
+        self._launch_reveal(cell, skip_solve=game.last_solve_result is not None)
+
+    def _launch_reveal(self, cell: Position, skip_solve: bool) -> None:
+        game = self.game
+        if game is None:
+            return
+        if not self.busy:
+            self._set_busy(True)
+        epoch, results = self.epoch, self._results
 
         def solve() -> None:
             # 工作线程只改游戏对象并把普通元组塞进队列，绝不碰 Tk
             error: str | None = None
             elapsed: float | None = None
             try:
-                game.reveal_at(cell)
+                game.reveal_at(cell, skip_solve=skip_solve)
             except Exception:
                 traceback.print_exc()
                 error = "engine error"
@@ -633,11 +660,42 @@ class GuesslessApp:
 
         threading.Thread(target=solve, name="guessless-reveal", daemon=True).start()
 
+    def _start_prefetch(self) -> None:
+        """落子结算后立刻在后台预求解新盘面，供下一次点击复用。
+
+        结果留在 ``game.last_solve_result``，下一次 ``reveal_at`` 用
+        ``skip_solve=True`` 直接取用，把原本卡在点击瞬间的求解耗时藏进思考时间。
+        线程只读棋盘，预求解期间主线程仍可插旗与重绘。
+        """
+        game = self.game
+        if (game is None or self._closed or self.over or self.busy or self._prefetching
+                or game.state is not GameState.RUNNING):
+            return
+        epoch, results = self.epoch, self._results
+        self._prefetching = True
+
+        def solve() -> None:
+            error: str | None = None
+            try:
+                game.solve(record=False)  # 预求解不是一次点击的决策，不进复盘快照
+            except Exception:
+                traceback.print_exc()
+                error = "engine error"
+            results.put((epoch, "prefetch", error, None, None))
+
+        threading.Thread(target=solve, name="guessless-prefetch", daemon=True).start()
+
     def request_hint(self) -> None:
         """花 5 秒罚时显示一次全盘三色提示，直到下一格被揭开。"""
         game = self.game
         if (game is None or self.busy or self.over or self.hint_active
+                or self._prefetching or self._pending_click is not None
                 or game.state is not GameState.RUNNING):
+            return
+        if game.last_solve_result is not None:
+            # 上一次落子后已经预求解过，提示直接复用缓存，不再跑一遍引擎
+            self._set_busy(True)
+            self._finish_hint(None, game.last_solve_result)
             return
         epoch, results = self.epoch, self._results
         self._set_busy(True)
@@ -647,7 +705,7 @@ class GuesslessApp:
             error: str | None = None
             result = None
             try:
-                result = game.solve()
+                result = game.solve(record=False)
             except Exception:
                 traceback.print_exc()
                 error = "engine error"
@@ -663,22 +721,32 @@ class GuesslessApp:
         self._after_poll = None
         if self._closed:
             return
-        finished: WorkerResult | None = None
+        finished: list[WorkerResult] = []
         while True:
             try:
                 item = self._results.get_nowait()
             except queue.Empty:
                 break
             if item[0] == self.epoch:  # 旧 epoch 的结果直接丢弃
-                finished = item
-        if finished is not None:
-            _, kind, error, elapsed, payload = finished
-            if kind == "hint":
+                finished.append(item)
+        for _, kind, error, elapsed, payload in finished:
+            if kind == "prefetch":
+                self._finish_prefetch(error)
+            elif kind == "hint":
                 self._finish_hint(error, payload)
             else:
                 self._finish_worker(error, elapsed)
-        elif self.busy:
+        if self.busy or self._prefetching:
             self._after_poll = self.root.after(40, self._poll_worker)
+
+    def _finish_prefetch(self, error: str | None) -> None:
+        """预求解结束：挂起的点击此时可以复用缓存结果，立刻结算。"""
+        self._prefetching = False
+        game = self.game
+        cached = error is None and game is not None and game.last_solve_result is not None
+        if self._pending_click is not None and not self._closed:
+            cell, self._pending_click = self._pending_click, None
+            self._launch_reveal(cell, skip_solve=cached)
 
     def _finish_hint(self, error: str | None, payload: object) -> None:
         self._set_busy(False)
@@ -749,6 +817,8 @@ class GuesslessApp:
         self._update_chips()
         self._update_best_label()
         self._redraw()
+        # 结算完棋盘就稳定了：立刻为下一次点击预求解，把求解耗时挪出点击瞬间
+        self._start_prefetch()
 
     def _build_loss_analysis(self, game: Minesweeper) -> LossAnalysis | None:
         """取引擎记录的决策快照；复盘失败时退回普通 BOOM 提示。"""
