@@ -81,6 +81,7 @@ class SolvedComponent:
 class SolvedComponentResult(NamedTuple):
     component: SolvedComponent
     table: Table
+    is_uniform: bool = False
 
     def position_mine_count(self, n_mines: int, idx: int) -> int:
         return self.table[ROOT_STATE].pos_mines_dist.get(n_mines, {}).get(idx, 0)

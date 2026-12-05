@@ -98,6 +98,8 @@ class Component(Protocol):
 
 class ComponentResult(Protocol):
     @property
+    def is_uniform(self) -> bool: ...
+    @property
     def component(self) -> Component: ...
     @property
     def n_mines_dist(self) -> Distribution: ...
@@ -129,6 +131,19 @@ class SolveResult:
         for i, component_result in enumerate(component_results):
             others_dist = self.mines_dist_preffix[i] * self.mines_dist_suffix[i + 1] # (总雷数 - 该分量可取雷数 = 其他分量可取雷数): 方案数量
 
+            if component_result.is_uniform: # 该分量的每个格子都是等价的
+                count_mines = sum(
+                    component_result.position_mine_count(n, 0) * # 这个分量取n个雷时这个格子可能是雷的方案数
+                    others_dist[self.total_mines - n_fixed_mines - n] # 这个分量取n个雷时其他格子的方案数
+                    for n in component_result.n_mines_dist
+                )
+                if count_mines == 0:
+                    self.must_be_safe.update(component_result.component.positions)
+                elif count_mines == n_total_solutions:
+                    self.must_be_mine.update(component_result.component.positions)
+                continue
+
+            # 各个格子不等价，需要逐个讨论
             for j, position in enumerate(component_result.component.positions):
                 count_mines = sum(
                     component_result.position_mine_count(n, j) * # 这个分量取n个雷时这个格子可能是雷的方案数

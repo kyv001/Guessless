@@ -25,6 +25,7 @@ class UnsolvedComponent:
 class UnsolvedComponentResult(NamedTuple):
     component: UnsolvedComponent
     n_mines_dist: Distribution
+    is_uniform: bool = True
 
     def position_mine_count(self, n_mines: int, idx: int) -> int:
         if not n_mines:
