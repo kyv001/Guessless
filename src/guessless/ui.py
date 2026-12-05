@@ -2,7 +2,7 @@
 """Guessless 的 Tk 图形界面。
 
 保持参考实现 (playground/minesweeper_tk.py) 的配色与触摸手感，并补充：
-窗口化默认、实时计时、持久化排行榜、昵称输入、多窗口与响应式布局。
+窗口化默认、实时计时、持久化排行榜、昵称输入、多窗口、响应式布局与成绩回放。
 
 关键约束：
 - 引擎的 ``reveal_at`` 在困难棋盘上可能阻塞数秒，因此一律放到 daemon 线程执行，
@@ -36,10 +36,11 @@ from tkinter import messagebox
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from guessless.core import GameState, Minesweeper, Position, Size, SolveResult
-    from guessless.leaderboard import DEFAULT_NAME, Entry, Leaderboard, sanitize_name
+    from guessless.leaderboard import (DEFAULT_NAME, Entry, Leaderboard, Move,
+                                       sanitize_name)
 else:
     from .core import GameState, Minesweeper, Position, Size, SolveResult
-    from .leaderboard import DEFAULT_NAME, Entry, Leaderboard, sanitize_name
+    from .leaderboard import DEFAULT_NAME, Entry, Leaderboard, Move, sanitize_name
 
 type WorkerResult = tuple[int, str, str | None, float | None, object]
 
@@ -357,8 +358,11 @@ class GuesslessApp:
         self._press_cell: Position | None = None
         self._press_time = self._thinking_index = 0.0
         self._active_click: Position | None = None
+        self._active_action = "dig"  # 当前点击是 dig 还是 chord
         self._prefetching = False  # 后台是否正在为下一次点击预求解
         self._pending_click: Position | None = None  # 预求解期间被挂起的点击
+        self._moves: list[Move] = []  # 本局回放日志（仅胜利时随排行榜保存）
+        self._record_board: dict[Position, tuple[bool, int, bool]] = {}  # 上次记录后的棋盘
         self._after_timer: str | None = None
         self._after_redraw: str | None = None
         self._after_poll: str | None = None
@@ -523,6 +527,9 @@ class GuesslessApp:
         self.hint_labels, self.hint_active = None, False
         self.time_penalty = 0.0
         self._revealed_before = 0
+        self._moves = []
+        self._record_board = {}
+        self._active_action = "dig"
         self.hint_btn.config(bg=NEUTRAL, activebackground=NEUTRAL_HOVER)
         self._set_why_visible(False)
         self.mines_value.config(fg="white")
@@ -623,6 +630,7 @@ class GuesslessApp:
         if game is None:
             return
         self._active_click = cell
+        self._active_action = "chord" if game.get_at(cell).revealed else "dig"
         self._revealed_before = self._revealed_count()
         if self._prefetching:
             # 上一次点击后的预求解还没结束：先挂起这次点击，
@@ -793,6 +801,8 @@ class GuesslessApp:
             for cell in game.board.values():
                 if not cell.revealed:  # 胜利时剩余暗格必定是雷，直接插旗展示
                     cell.flagged = True
+            # 自动插旗属于最后一步：先记录下来，再连同整局回放写入排行榜
+            self._record_step(self._active_click, self._active_action, "won", self.final_elapsed)
             new_best = self._record_win(self.final_elapsed)
             self.banner = ("win", f"WIN {format_time(self.final_elapsed)}", "NEW BEST" if new_best else None)
             self.analysis, self._card_visible = None, False
@@ -812,8 +822,11 @@ class GuesslessApp:
             self.banner = None if self.analysis is not None else ("lost", "BOOM", None)
             self._clear_hint()
             self._set_why_visible(self.analysis is not None)
-        elif self.hint_active and self._revealed_count() > self._revealed_before:
-            self._clear_hint()  # 揭开下一格后提示自动失效
+            self._record_step(self._active_click, self._active_action, "lost", self.final_elapsed)
+        else:
+            if self.hint_active and self._revealed_count() > self._revealed_before:
+                self._clear_hint()  # 揭开下一格后提示自动失效
+            self._record_step(self._active_click, self._active_action, "running")
         self._update_chips()
         self._update_best_label()
         self._redraw()
@@ -884,7 +897,10 @@ class GuesslessApp:
         game = self.game
         if self.busy or self.over or game is None or game.get_at(cell).revealed:
             return
+        was_flagged = game.get_at(cell).flagged
         game.flag_at(cell)  # 首挖前引擎会静默忽略，这里不报错
+        if game.get_at(cell).flagged != was_flagged:  # 首挖前的插旗不算一步
+            self._record_step(cell, "flag", "running", self._current_seconds())
         self._update_chips()
         self._redraw()
 
@@ -1063,20 +1079,10 @@ class GuesslessApp:
         return lines
 
     def _draw_mine(self, x0: float, y0: float, cell: int, color: str = MINE) -> None:
-        cx, cy, radius, line = x0 + cell / 2, y0 + cell / 2, cell * 0.2, max(2, int(cell * 0.06))
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
-            self.canvas.create_line(cx, cy, cx + dx * radius * 1.9, cy + dy * radius * 1.9,
-                                    fill=color, width=line)
-        self.canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
-                                fill=color, outline=color)
+        _draw_mine_marker(self.canvas, x0, y0, cell, color)
 
     def _draw_flag(self, x0: float, y0: float, cell: int, color: str = FLAG) -> None:
-        cx, line = x0 + cell * 0.32, max(2, int(cell * 0.08))
-        self.canvas.create_line(cx, y0 + cell * 0.18, cx, y0 + cell * 0.82, fill=MINE, width=line)
-        self.canvas.create_line(x0 + cell * 0.2, y0 + cell * 0.82, x0 + cell * 0.62, y0 + cell * 0.82,
-                                fill=MINE, width=line)
-        self.canvas.create_polygon(cx, y0 + cell * 0.2, x0 + cell * 0.7, y0 + cell * 0.36,
-                                   cx, y0 + cell * 0.52, fill=color, outline=color)
+        _draw_flag_marker(self.canvas, x0, y0, cell, color)
 
     def _draw_banner(self, width: int, height: int) -> None:
         if self.banner is None:
@@ -1153,7 +1159,7 @@ class GuesslessApp:
         self.best_value.config(text=format_time(best.seconds) if best is not None else "-")
 
     def _record_win(self, seconds: float) -> bool:
-        """胜利时保存唯一一条记录；返回是否刷新了本难度最佳成绩。"""
+        """胜利时保存唯一一条记录（含整局回放）；返回是否刷新了本难度最佳成绩。"""
         name = sanitize_name(self._name_var.get())
         self._name_var.set(name)
         self._persist_name()
@@ -1162,13 +1168,37 @@ class GuesslessApp:
         key = self.difficulty.key
         before = self._lb_best(key)
         try:
-            self.lb.add(name, key, max(float(seconds), 0.001))
+            self.lb.add(name, key, max(float(seconds), 0.001), tuple(self._moves))
         except Exception:
             traceback.print_exc()
             return False
         # 只比较前后最佳成绩：不依赖 add() 返回的具体 Entry（多窗口/实现细节都可能变化）
         after = self._lb_best(key)
         return after is not None and (before is None or after.seconds < before.seconds)
+
+    def _record_step(self, cell: Position | None, action: str, state: str,
+                     elapsed: float | None = None) -> None:
+        """把一次点击造成的棋盘变化追加到回放日志；只读棋盘，不改游戏状态。"""
+        game = self.game
+        if game is None or cell is None:
+            return
+        revealed: list[tuple[int, int, int]] = []
+        flags: list[tuple[int, int, bool]] = []
+        current: dict[Position, tuple[bool, int, bool]] = {}
+        for position, board_cell in game.board.items():
+            was_revealed, _, was_flagged = self._record_board.get(position, (False, 0, False))
+            if board_cell.revealed and not was_revealed:
+                revealed.append((position.x, position.y, board_cell.number))
+            if board_cell.flagged != was_flagged:
+                flags.append((position.x, position.y, board_cell.flagged))
+            current[position] = (board_cell.revealed, board_cell.number, board_cell.flagged)
+        if not revealed and not flags and state == "running":
+            return  # 没有实际变化的点击（例如首挖前的插旗）不占回放步
+        if elapsed is None:
+            elapsed = self._current_seconds()
+        self._record_board = current
+        self._moves.append(Move(cell.x, cell.y, action, tuple(revealed), tuple(flags),
+                                state, round(max(0.0, elapsed), 3)))
 
     def _on_name_changed(self, _event: tk.Event | None = None) -> None:
         self._cancel_after("_after_name")
@@ -1308,6 +1338,28 @@ class GuesslessApp:
             pass
 
 
+def _draw_mine_marker(canvas: tk.Canvas, x0: float, y0: float, cell: int,
+                      color: str = MINE) -> None:
+    """画一个地雷图标；游戏与回放共用。"""
+    cx, cy, radius, line = x0 + cell / 2, y0 + cell / 2, cell * 0.2, max(2, int(cell * 0.06))
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+        canvas.create_line(cx, cy, cx + dx * radius * 1.9, cy + dy * radius * 1.9,
+                           fill=color, width=line)
+    canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                       fill=color, outline=color)
+
+
+def _draw_flag_marker(canvas: tk.Canvas, x0: float, y0: float, cell: int,
+                      color: str = FLAG) -> None:
+    """画一面旗子；游戏与回放共用。"""
+    cx, line = x0 + cell * 0.32, max(2, int(cell * 0.08))
+    canvas.create_line(cx, y0 + cell * 0.18, cx, y0 + cell * 0.82, fill=MINE, width=line)
+    canvas.create_line(x0 + cell * 0.2, y0 + cell * 0.82, x0 + cell * 0.62, y0 + cell * 0.82,
+                       fill=MINE, width=line)
+    canvas.create_polygon(cx, y0 + cell * 0.2, x0 + cell * 0.7, y0 + cell * 0.36,
+                          cx, y0 + cell * 0.52, fill=color, outline=color)
+
+
 def _draw_panel(canvas: tk.Canvas, x0: float, y0: float, x1: float, y1: float,
                 radius: int, fill: str, outline: str, width: int) -> None:
     """画一个圆角面板（用矩形 + 四分之一圆近似）。"""
@@ -1345,7 +1397,7 @@ class RankDialog(tk.Toplevel):
             self.wm_attributes("-type", "dialog")  # 平铺 WM 上保持浮动；Windows 不支持则忽略
         except tk.TclError:
             pass
-        self.minsize(app._px(360), app._px(320))
+        self.minsize(app._px(420), app._px(320))
         self.geometry(self._initial_geometry())
         tabs = tk.Frame(self, bg=BAR)
         tabs.pack(side="top", fill="x")
@@ -1386,7 +1438,7 @@ class RankDialog(tk.Toplevel):
     def _initial_geometry(self) -> str:
         root = self.app.root
         root.update_idletasks()
-        width, height = self.app._px(460), self.app._px(470)
+        width, height = self.app._px(560), self.app._px(470)
         x = root.winfo_rootx() + max(0, (root.winfo_width() - width) // 2)
         y = root.winfo_rooty() + max(0, (root.winfo_height() - height) // 2)
         return f"{width}x{height}+{x}+{y}"
@@ -1448,10 +1500,11 @@ class RankDialog(tk.Toplevel):
                      fg=MUTED, bg=BG).pack(fill="both", expand=True, pady=self.app._px(40))
         else:
             self._rows.grid_columnconfigure(1, weight=1)
-            for column, text in enumerate(("RANK", "NAME", "TIME", "DATE")):
+            for column, text in enumerate(("RANK", "NAME", "TIME", "DATE", "REPLAY")):
                 tk.Label(self._rows, text=text, font=(self.app.ui_family, 7, "bold"), fg=MUTED, bg=BG,
-                         anchor="w").grid(row=0, column=column, sticky="ew",
-                                          padx=self.app._px(4), pady=(0, self.app._px(3)))
+                         anchor="w").grid(
+                    row=0, column=column, sticky="ew",
+                    padx=self.app._px(4), pady=(0, self.app._px(3)))
             player = self.app.player_name().casefold()
             for index, entry in enumerate(entries):
                 name = str(getattr(entry, "name", "?"))
@@ -1471,8 +1524,485 @@ class RankDialog(tk.Toplevel):
                              bg=ROW_HIGHLIGHT if highlight else BG).grid(
                         row=index + 1, column=column, sticky="ew" if column == 1 else "e",
                         padx=self.app._px(4), pady=self.app._px(3))
+                has_replay = bool(getattr(entry, "replay", None)) and self.app.lb is not None
+                replay_button = tk.Button(
+                    self._rows, text="Replay" if has_replay else "—",
+                    command=lambda e=entry: self._open_replay(e),
+                    font=(self.app.ui_family, 8, "bold"),
+                    bg=ACCENT_HOVER if has_replay else BG,
+                    fg="white" if has_replay else MUTED,
+                    activebackground=ACCENT, activeforeground="white",
+                    disabledforeground=MUTED, relief="flat", bd=0, highlightthickness=0,
+                    cursor="hand2" if has_replay else "arrow", takefocus=0,
+                    state="normal" if has_replay else "disabled",
+                    padx=self.app._px(8), pady=self.app._px(3))
+                replay_button.grid(row=index + 1, column=4, sticky="e",
+                                   padx=self.app._px(4), pady=self.app._px(3))
         self._body_canvas.yview_moveto(0)
         self._sync_scroll()
+
+    def _open_replay(self, entry: Entry) -> None:
+        if self.app.lb is None or not getattr(entry, "replay", None):
+            return
+        try:
+            ReplayDialog(self.app, entry)
+        except Exception:
+            traceback.print_exc()
+            try:
+                messagebox.showerror("Guessless", "Could not open this replay.", parent=self)
+            except tk.TclError:
+                pass
+
+
+REPLAY_SPEEDS = (0.5, 1.0, 2.0, 4.0)  # 1.0 = 记录中的真实时间流速
+DEFAULT_SPEED_INDEX = 1
+REPLAY_ACTION_TEXT = {"dig": "Dig", "flag": "Flag", "chord": "Chord"}
+
+
+@dataclass
+class ReplayCell:
+    """回放用的只读格子状态。"""
+
+    revealed: bool = False
+    number: int = 0
+    flagged: bool = False
+
+
+class ReplayDialog(tk.Toplevel):
+    """按格子回放一条排行榜记录；默认按记录中的真实时间流速推进。"""
+
+    def __init__(self, app: GuesslessApp, entry: Entry) -> None:
+        super().__init__(app.root)
+        self.app = app
+        self.entry = entry
+        self.difficulty = DIFFICULTY_BY_KEY.get(entry.difficulty, app.difficulty)
+        self._moves: tuple[Move, ...] = ()
+        if app.lb is not None:
+            try:
+                self._moves = app.lb.load_replay(entry) or ()
+            except Exception:
+                traceback.print_exc()
+        self._closed = False
+        self._index = 0
+        self._cells: dict[Position, ReplayCell] = {}
+        self._state = "ready"
+        self._last_move: Move | None = None
+        self._playing = False
+        self._speed_index = DEFAULT_SPEED_INDEX
+        self._after_play: str | None = None
+        self._play_base: float | None = None  # 本轮播放的 wall-clock 锚点
+        self._play_elapsed = 0.0  # 锚点对应的记录时刻（秒）
+        self._paused_position: float | None = None  # 暂停时的虚拟时刻
+        self._after_scale: str | None = None
+        self._pending_scale: int | None = None
+        self._syncing_scale = False
+        self._scale_dragging = False
+        self._cell = self._ox = self._oy = 0
+
+        self.title("Guessless - Replay")
+        self.configure(bg=BG)
+        self.transient(app.root)
+        try:
+            self.wm_attributes("-type", "dialog")  # 平铺 WM 上保持浮动；Windows 不支持则忽略
+        except tk.TclError:
+            pass
+        self._cell_font = tkfont.Font(root=self, family=app.ui_family, size=12, weight="bold")
+        self._banner_font = tkfont.Font(root=self, family=app.ui_family, size=20, weight="bold")
+        self._banner_sub_font = tkfont.Font(root=self, family=app.ui_family, size=9, weight="bold")
+        self._message_font = tkfont.Font(root=self, family=app.ui_family, size=12, weight="bold")
+        self._build_ui()
+        self._apply_window()
+        self._rebuild(0)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _event: self.close())
+        self.bind("<space>", self._on_space)
+        self.bind("<Left>", lambda _event: self._step(-1))
+        self.bind("<Right>", lambda _event: self._step(1))
+        self.bind("<Home>", lambda _event: self._seek(0))
+        self.bind("<End>", lambda _event: self._seek(len(self._moves)))
+        self.after(10, self._focus_board)
+
+    # ---- 界面 --------------------------------------------------------
+    def _build_ui(self) -> None:
+        app = self.app
+        header = tk.Frame(self, bg=BAR)
+        header.pack(side="top", fill="x")
+        left = tk.Frame(header, bg=BAR)
+        left.pack(side="left", padx=app._px(10), pady=app._px(7))
+        tk.Label(left, text=f"{self.entry.name} · {self.difficulty.label}",
+                 font=(app.ui_family, 13, "bold"), fg="white", bg=BAR).pack(anchor="w")
+        subtitle = f"WIN {format_time(self.entry.seconds)} · {format_date(self.entry.when)}"
+        tk.Label(left, text=subtitle, font=(app.ui_family, 8, "bold"),
+                 fg=WIN_SUB if self._moves else MUTED, bg=BAR).pack(anchor="w")
+        right = tk.Frame(header, bg=BAR)
+        right.pack(side="right", padx=app._px(10))
+        self._step_label = tk.Label(right, text="", font=(app.mono_family, 9, "bold"),
+                                    fg="#cfd8dc", bg=BAR, anchor="e")
+        self._step_label.pack(anchor="e")
+        tk.Label(right, text="real-time · Space play/pause · ←/→ step · Esc close",
+                 font=(app.ui_family, 8), fg=MUTED, bg=BAR, anchor="e").pack(anchor="e")
+
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        self.canvas.pack(side="top", fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda _event: self._redraw())
+
+        bar = tk.Frame(self, bg=BAR)
+        bar.pack(side="bottom", fill="x")
+        controls = tk.Frame(bar, bg=BAR)
+        controls.pack(side="top", fill="x", padx=app._px(8), pady=(app._px(6), app._px(2)))
+        self._home_btn = self._button(controls, "Reset", lambda: self._seek(0))
+        self._prev_btn = self._button(controls, "◀ Prev", lambda: self._step(-1))
+        self._play_btn = self._button(controls, "Play", self._toggle_play,
+                                      bg=ACCENT, active=ACCENT_HOVER, width=6)
+        self._next_btn = self._button(controls, "Next ▶", lambda: self._step(1))
+        self._speed_btn = self._button(controls, "1×", self._cycle_speed, width=4)
+        for button in (self._home_btn, self._prev_btn, self._play_btn,
+                       self._next_btn, self._speed_btn):
+            button.pack(side="left", padx=app._px(3))
+
+        self._scale = tk.Scale(bar, from_=0, to=max(1, len(self._moves)), orient="horizontal",
+                               showvalue=0, command=self._on_scale, bg=NEUTRAL, fg=MUTED,
+                               troughcolor=BG, activebackground=ACCENT_HOVER, highlightthickness=0,
+                               bd=0, relief="flat", sliderrelief="flat", takefocus=0,
+                               sliderlength=app._px(18), width=app._px(10))
+        self._scale.pack(side="top", fill="x", padx=app._px(10), pady=(0, app._px(4)))
+        self._scale.bind("<ButtonPress-1>", self._on_scale_press)
+        self._scale.bind("<ButtonRelease-1>", self._on_scale_release)
+
+    def _button(self, parent: tk.Misc, text: str, command: object, *,
+                bg: str = NEUTRAL, active: str = NEUTRAL_HOVER, width: int = 0) -> tk.Button:
+        app = self.app
+        return tk.Button(parent, text=text, command=command, font=(app.ui_family, 10, "bold"),
+                         bg=bg, fg="white", activebackground=active, activeforeground="white",
+                         disabledforeground=MUTED, relief="flat", bd=0, highlightthickness=0,
+                         cursor="hand2", takefocus=0, width=width,
+                         padx=app._px(10), pady=app._px(5))
+
+    def _apply_window(self) -> None:
+        root = self.app.root
+        screen_w, screen_h = max(1, root.winfo_screenwidth()), max(1, root.winfo_screenheight())
+        width = min(self.app._px(980), int(screen_w * 0.9))
+        height = min(self.app._px(780), int(screen_h * 0.9))
+        self.minsize(self.app._px(480), self.app._px(380))
+        x = root.winfo_rootx() + max(0, (root.winfo_width() - width) // 2)
+        y = root.winfo_rooty() + max(0, (root.winfo_height() - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _focus_board(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.canvas.focus_set()
+        except tk.TclError:
+            pass
+
+    # ---- 回放状态 ----------------------------------------------------
+    def _moves_end(self, index: int) -> float:
+        """应用 index 步之后的记录时刻（秒）。"""
+        return self._moves[index - 1].elapsed if 0 < index <= len(self._moves) else 0.0
+
+    def _position(self) -> float:
+        """当前回放的虚拟时间（记录中的秒数），按倍速推进。"""
+        if self._play_base is None:
+            if self._paused_position is not None:
+                return self._paused_position
+            return self._play_elapsed
+        speed = REPLAY_SPEEDS[self._speed_index]
+        return self._play_elapsed + max(0.0, time.monotonic() - self._play_base) * speed
+
+    def _apply_move(self, index: int) -> None:
+        """把第 index 步（0 基）的棋盘差异应用到当前棋盘。"""
+        move = self._moves[index]
+        for x, y, number in move.revealed:
+            cell = self._cells.get(Position(x, y))
+            if cell is not None:
+                cell.revealed, cell.number, cell.flagged = True, number, False
+        for x, y, flagged in move.flags:
+            cell = self._cells.get(Position(x, y))
+            if cell is not None:
+                cell.flagged = flagged
+                if flagged:
+                    cell.revealed = False  # 旗子只画在暗格上
+
+    def _rebuild(self, index: int) -> None:
+        index = max(0, min(index, len(self._moves)))
+        self._cells = {Position(x, y): ReplayCell()
+                       for y in range(self.difficulty.rows)
+                       for x in range(self.difficulty.cols)}
+        for move_index in range(index):
+            self._apply_move(move_index)
+        self._state = self._moves[index - 1].state if index else "ready"
+        self._index = index
+        self._last_move = self._moves[index - 1] if index else None
+        self._redraw()
+        self._update_controls()
+
+    def _toggle_play(self) -> None:
+        if not self._moves:
+            return
+        if self._playing:
+            self._pause_playback()
+            return
+        if self._index >= len(self._moves):
+            self._rebuild(0)  # 播完后再按播放：从头重播
+            self._paused_position = None
+        self._start_playback()
+
+    def _start_playback(self) -> None:
+        self._playing = True
+        self._play_base = time.monotonic()
+        if self._paused_position is not None:
+            self._play_elapsed = self._paused_position
+            self._paused_position = None
+        else:
+            self._play_elapsed = self._moves_end(self._index)
+        self._schedule_play()
+        self._update_controls()
+
+    def _pause_playback(self) -> None:
+        if self._play_base is not None:
+            self._paused_position = self._position()
+        self._playing = False
+        self._play_base = None
+        self._cancel_play_after()
+        self._update_controls()
+
+    def _finish_playback(self) -> None:
+        self._playing = False
+        self._play_base = None
+        self._play_elapsed = 0.0
+        self._paused_position = None
+        self._cancel_play_after()
+        self._update_controls()
+
+    def _schedule_play(self) -> None:
+        """按绝对回放时钟安排下一次到期检查。"""
+        if not (self._playing and self._play_base is not None
+                and not self._closed and self._index < len(self._moves)):
+            return
+        remaining = self._moves[self._index].elapsed - self._position()
+        speed = REPLAY_SPEEDS[self._speed_index]
+        delay = 1 if remaining <= 0 else max(1, math.ceil(remaining / speed * 1000))
+        self._after_play = self.after(delay, self._auto_step)
+
+    def _auto_step(self) -> None:
+        self._after_play = None
+        if self._closed or not self._playing or self._play_base is None:
+            return
+        # 按虚拟时钟补齐所有已到期的步：绘制耗时不会累积成延迟；
+        # 高频操作一次到期多步时合并应用，保证整体仍按记录中的真实时间推进。
+        position = self._position()
+        applied = 0
+        while (self._index < len(self._moves)
+               and self._moves[self._index].elapsed <= position + 1e-9):
+            self._apply_move(self._index)
+            self._index += 1
+            applied += 1
+        if applied:
+            self._last_move = self._moves[self._index - 1] if self._index else None
+            self._state = self._last_move.state if self._last_move is not None else "ready"
+            self._redraw()
+            self._update_controls()
+        if self._index >= len(self._moves):
+            self._finish_playback()
+            return
+        self._schedule_play()
+
+    def _cancel_play_after(self) -> None:
+        if self._after_play is not None:
+            try:
+                self.after_cancel(self._after_play)
+            except tk.TclError:
+                pass
+            self._after_play = None
+
+    def _step(self, delta: int) -> None:
+        if self._moves:
+            self._seek(self._index + delta)
+
+    def _seek(self, index: int) -> None:
+        if not self._moves:
+            return
+        if self._playing:
+            self._pause_playback()
+        self._paused_position = None  # 手动跳步后从新的位置开始计时
+        index = max(0, min(index, len(self._moves)))
+        if index != self._index:
+            self._rebuild(index)
+        else:
+            self._update_controls()
+
+    def _cycle_speed(self) -> None:
+        if self._playing and self._play_base is not None:
+            position = self._position()
+            self._speed_index = (self._speed_index + 1) % len(REPLAY_SPEEDS)
+            self._play_base = time.monotonic()
+            self._play_elapsed = position
+            self._cancel_play_after()
+            self._schedule_play()
+        else:
+            self._speed_index = (self._speed_index + 1) % len(REPLAY_SPEEDS)
+        self._update_controls()
+
+    def _on_scale(self, value: str) -> None:
+        # 只有用户按住进度条时才把它当成 seek；播放时同步滑块位置
+        # 也会触发 Scale 的 command，绝不能让它把播放暂停掉。
+        if not self._scale_dragging or self._syncing_scale or not self._moves:
+            return
+        try:
+            index = int(round(float(value)))
+        except (TypeError, ValueError):
+            return
+        self._pending_scale = max(0, min(index, len(self._moves)))
+        if self._after_scale is None:
+            self._after_scale = self.after(25, self._apply_scale)
+
+    def _on_scale_press(self, _event: tk.Event) -> None:
+        # 拖动进度条时暂停，且不要让定时回调把滑块弹回旧位置
+        self._scale_dragging = True
+        if self._playing:
+            self._pause_playback()
+            self._paused_position = None
+
+    def _on_scale_release(self, _event: tk.Event) -> None:
+        self._scale_dragging = False
+        if self._after_scale is not None:
+            try:
+                self.after_cancel(self._after_scale)
+            except tk.TclError:
+                pass
+            self._after_scale = None
+        index, self._pending_scale = self._pending_scale, None
+        if index is not None:
+            self._seek(index)
+        else:
+            self._update_controls()
+
+    def _apply_scale(self) -> None:
+        self._after_scale = None
+        index, self._pending_scale = self._pending_scale, None
+        if index is not None:
+            self._seek(index)
+
+    def _on_space(self, event: tk.Event) -> str | None:
+        if isinstance(event.widget, tk.Button):  # 按钮自己会处理空格，避免双触发
+            return None
+        self._toggle_play()
+        return "break"
+
+    def _update_controls(self) -> None:
+        total = len(self._moves)
+        move = self._last_move
+        if not total:
+            step = "No replay data"
+        elif move is None:
+            step = f"0 / {total} · Start"
+        else:
+            action = REPLAY_ACTION_TEXT.get(move.action, "Click")
+            step = (f"{self._index} / {total} · {action} ({move.x + 1}, {move.y + 1})"
+                    f" · {format_time(move.elapsed)}")
+        self._step_label.config(text=step)
+        for button in (self._home_btn, self._prev_btn, self._play_btn,
+                       self._next_btn, self._speed_btn):
+            button.config(state="normal" if total else "disabled")
+        if total:
+            self._home_btn.config(state="normal" if self._index > 0 else "disabled")
+            self._prev_btn.config(state="normal" if self._index > 0 else "disabled")
+            self._next_btn.config(state="normal" if self._index < total else "disabled")
+        self._play_btn.config(text="Pause" if self._playing else "Play",
+                              bg=DANGER if self._playing else ACCENT,
+                              activebackground=DANGER_HOVER if self._playing else ACCENT_HOVER)
+        self._speed_btn.config(text=f"{REPLAY_SPEEDS[self._speed_index]:g}×",
+                               state="normal" if total else "disabled")
+        self._scale.config(to=max(1, total), state="normal" if total else "disabled")
+        if self._scale_dragging:  # 拖动中保持滑块跟随鼠标，不被回写
+            return
+        self._syncing_scale = True
+        try:
+            self._scale.set(self._index)
+        finally:
+            self._syncing_scale = False
+
+    # ---- 绘制 --------------------------------------------------------
+    def _redraw(self) -> None:
+        if self._closed:
+            return
+        canvas = self.canvas
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+        if not self._moves:
+            canvas.create_text(width / 2, height / 2, text="No replay data for this record",
+                               font=self._message_font, fill=MUTED)
+            return
+        cell, ox, oy = board_metrics(width, height, self.difficulty.cols, self.difficulty.rows,
+                                     max(4, self.app._px(12)), max(4, self.app._px(6)),
+                                     max(20, self.app._px(110)))
+        self._cell, self._ox, self._oy = cell, ox, oy
+        self._cell_font.configure(size=max(7, int(cell * 0.45)))
+        edge = max(1, self.app._px(2))
+        for position, data in self._cells.items():
+            x0, y0 = ox + position.x * cell, oy + position.y * cell
+            x1, y1 = x0 + cell, y0 + cell
+            if data.revealed:
+                canvas.create_rectangle(x0, y0, x1, y1, fill=REVEALED, outline=GRID)
+                if data.number:
+                    canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=str(data.number),
+                                       font=self._cell_font,
+                                       fill=NUM_COLORS.get(data.number, "#000000"))
+            else:
+                canvas.create_rectangle(x0, y0, x1, y1, fill=HIDDEN, outline=HIDDEN_EDGE, width=edge)
+                if data.flagged:
+                    _draw_flag_marker(canvas, x0, y0, cell, FLAG)
+        if self._last_move is not None:
+            move = self._last_move
+            if 0 <= move.x < self.difficulty.cols and 0 <= move.y < self.difficulty.rows:
+                inset = max(2, self.app._px(3))
+                x0, y0 = ox + move.x * cell, oy + move.y * cell
+                canvas.create_rectangle(x0 + inset, y0 + inset, x0 + cell - inset, y0 + cell - inset,
+                                        outline=ACCENT, width=max(2, self.app._px(3)))
+        if self._state == "won":
+            self._draw_badge(width, height, "WIN", WIN_COLOR, format_time(self.entry.seconds))
+        elif self._state == "lost":
+            self._draw_badge(width, height, "BOOM", LOSE_COLOR, None)
+
+    def _draw_badge(self, width: int, height: int, text: str, color: str,
+                    subtitle: str | None) -> None:
+        pad_x, pad_y = self.app._px(18), self.app._px(10)
+        big, sub = self._banner_font, self._banner_sub_font
+        line, sub_line = big.metrics("linespace"), sub.metrics("linespace") if subtitle else 0
+        gap = self.app._px(2) if subtitle else 0
+        inner = max(big.measure(text), sub.measure(subtitle) if subtitle else 0)
+        panel_w = min(inner + 2 * pad_x, max(8, width - 8))
+        panel_h = min(line + gap + sub_line + 2 * pad_y, max(8, height - 8))
+        x0, y0 = (width - panel_w) // 2, (height - panel_h) // 2
+        _draw_panel(self.canvas, x0, y0, x0 + panel_w, y0 + panel_h,
+                    self.app._px(10), BAR, color, max(2, self.app._px(3)))
+        self.canvas.create_text(x0 + panel_w / 2, y0 + pad_y + line / 2,
+                                text=text, font=big, fill=color)
+        if subtitle:
+            self.canvas.create_text(x0 + panel_w / 2, y0 + pad_y + line + gap + sub_line / 2,
+                                    text=subtitle, font=sub, fill=WIN_SUB)
+
+    # ---- 关闭 --------------------------------------------------------
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._playing = False
+        self._play_base = None
+        self._cancel_play_after()
+        if self._after_scale is not None:
+            try:
+                self.after_cancel(self._after_scale)
+            except tk.TclError:
+                pass
+            self._after_scale = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
 def _parse_geometry(value: str) -> tuple[int, int]:

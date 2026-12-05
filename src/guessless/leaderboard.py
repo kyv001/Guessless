@@ -1,5 +1,11 @@
 # -*- AI Generated -*-
-"""本地排行榜存储（纯标准库）：昵称 + 各难度最快成绩；多窗口共享同一 JSON 文件，磁盘/格式问题只设置 warning，不抛异常。"""
+"""本地排行榜存储（纯标准库）：昵称 + 各难度最快成绩 + 每局回放。
+
+多窗口共享同一 JSON 文件，磁盘/格式问题只设置 warning，不抛异常。
+回放数据体积远大于成绩本身，因此单独存放在排行榜目录的 ``replays/`` 下：
+成绩条目只保存文件名（``Entry.replay``），打开回放时才读取，避免每次刷新
+排行榜都解析整段棋谱。旧版排行榜没有 ``replay`` 字段，仍可正常读取。
+"""
 
 from __future__ import annotations
 
@@ -8,9 +14,11 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,11 +27,30 @@ DEFAULT_NAME = "Player"
 MAX_NAME_LEN = 16
 MAX_ENTRIES_PER_DIFFICULTY = 10
 DIFFICULTIES = ("easy", "medium", "hard")
+REPLAY_DIRNAME = "replays"
+REPLAY_VERSION = 1
+MAX_REPLAY_MOVES = 20000
+MOVE_ACTIONS = ("dig", "flag", "chord")
+MOVE_STATES = ("running", "won", "lost")
 
 _FILENAME = "leaderboard.json"
 _CORRUPT_WARNING = "leaderboard file was corrupt; starting empty"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SPACE = re.compile(r"\s+")
+_REPLAY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.json$")
+
+
+@dataclass(frozen=True)
+class Move:
+    """回放中的一步：点击的格子、该步造成的棋盘变化与当时状态。"""
+
+    x: int
+    y: int
+    action: str  # dig / flag / chord
+    revealed: tuple[tuple[int, int, int], ...] = ()  # 本步新翻开的 (x, y, number)
+    flags: tuple[tuple[int, int, bool], ...] = ()  # 本步旗子状态改变的 (x, y, flagged)
+    state: str = "running"  # running / won / lost
+    elapsed: float = 0.0  # 本步结束时的用时（秒，含提示罚时）
 
 
 @dataclass(frozen=True)
@@ -32,6 +59,7 @@ class Entry:
     difficulty: str
     seconds: float
     when: float  # 写入时的 epoch 秒
+    replay: str | None = None  # replays/ 下的回放文件名；旧记录或写入失败时为 None
 
 
 def default_leaderboard_path() -> Path:
@@ -63,6 +91,84 @@ def _number(value: object, default: float) -> float:
     except (TypeError, ValueError):
         return default
     return result if math.isfinite(result) else default
+
+
+def _integer(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _valid_replay_name(name: object) -> str | None:
+    """只接受 replays/ 下的普通文件名，避免路径穿越。"""
+    if not isinstance(name, str) or _REPLAY_NAME.fullmatch(name) is None:
+        return None
+    return name
+
+
+def _parse_revealed(value: object) -> tuple[tuple[int, int, int], ...]:
+    if not isinstance(value, list):
+        return ()
+    cells: list[tuple[int, int, int]] = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        x, y, number = _integer(item[0]), _integer(item[1]), _integer(item[2])
+        if x is None or y is None or number is None:
+            continue
+        if x < 0 or y < 0 or not 0 <= number <= 8:
+            continue
+        cells.append((x, y, number))
+    return tuple(cells)
+
+
+def _parse_flags(value: object) -> tuple[tuple[int, int, bool], ...]:
+    if not isinstance(value, list):
+        return ()
+    cells: list[tuple[int, int, bool]] = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        x, y = _integer(item[0]), _integer(item[1])
+        raw = item[2]
+        if isinstance(raw, bool):
+            flagged = raw
+        elif isinstance(raw, int) and raw in (0, 1):
+            flagged = bool(raw)
+        else:
+            continue
+        if x is None or y is None or x < 0 or y < 0:
+            continue
+        cells.append((x, y, flagged))
+    return tuple(cells)
+
+
+def _parse_moves(value: object) -> tuple[Move, ...]:
+    """容错解析回放步骤；无法识别的单步会被跳过。"""
+    if not isinstance(value, list):
+        return ()
+    moves: list[Move] = []
+    for item in value[:MAX_REPLAY_MOVES]:
+        if not isinstance(item, dict):
+            continue
+        x, y = _integer(item.get("x")), _integer(item.get("y"))
+        action = item.get("action")
+        if x is None or y is None or x < 0 or y < 0:
+            continue
+        if not isinstance(action, str) or action not in MOVE_ACTIONS:
+            continue
+        state = item.get("state")
+        if not isinstance(state, str) or state not in MOVE_STATES:
+            state = "running"
+        moves.append(Move(x, y, action,
+                          _parse_revealed(item.get("revealed")),
+                          _parse_flags(item.get("flags")),
+                          state,
+                          max(_number(item.get("elapsed"), 0.0), 0.0)))
+    return tuple(moves)
 
 
 def _describe_error(exc: OSError) -> str:
@@ -137,14 +243,15 @@ class Leaderboard:
             return None
         name = item.get("name")
         when = max(_number(item.get("when"), 0.0), 0.0)
-        return Entry(sanitize_name(name if isinstance(name, str) else None), difficulty, seconds, when)
+        return Entry(sanitize_name(name if isinstance(name, str) else None), difficulty, seconds,
+                     when, _valid_replay_name(item.get("replay")))
 
     def _save(self) -> bool:
         if self._corrupt_pending:  # 重建前把损坏文件改名备份，绝不直接删除玩家数据
             with suppress(OSError):
                 os.replace(self._path, self._path.with_name(self._path.name + ".corrupt"))
             self._corrupt_pending = False
-        payload = {"version": 1, "last_name": self._last_name, "entries": [asdict(e) for e in self._entries]}
+        payload = {"version": 2, "last_name": self._last_name, "entries": [asdict(e) for e in self._entries]}
         temp_path: Path | None = None
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -163,23 +270,79 @@ class Leaderboard:
         self.warning = self._storage_warning
         return True
 
-    def add(self, name: str | None, difficulty: str, seconds: float) -> Entry:
+    def add(self, name: str | None, difficulty: str, seconds: float,
+            moves: Sequence[Move] = ()) -> Entry:
         if difficulty not in DIFFICULTIES:
             raise ValueError(f"unknown difficulty: {difficulty!r}")
         if (value := _number(seconds, -1.0)) <= 0:
             raise ValueError("seconds must be a positive number")
         self.refresh()
-        entry = Entry(sanitize_name(name), difficulty, value, time.time())  # 即使随后被 prune 挤出，也返回本次新增记录
+        replay = self._write_replay(difficulty, tuple(moves)[:MAX_REPLAY_MOVES])
+        entry = Entry(sanitize_name(name), difficulty, value, time.time(), replay)  # 即使随后被 prune 挤出，也返回本次新增记录
         self._entries.append(entry)
         self._prune()
         self._save()
         return entry
 
+    def load_replay(self, entry: Entry) -> tuple[Move, ...] | None:
+        """读取一条记录的回放步骤；文件缺失、损坏或与难度不符时返回 None。"""
+        name = _valid_replay_name(entry.replay)
+        if name is None:
+            return None
+        path = self._path.parent / REPLAY_DIRNAME / name
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        stored = raw.get("difficulty")
+        if stored is not None and stored != entry.difficulty:
+            return None
+        moves = _parse_moves(raw.get("moves"))
+        return moves if moves else None
+
+    def _write_replay(self, difficulty: str, moves: tuple[Move, ...]) -> str | None:
+        """把回放写成独立文件；失败只返回 None，不影响成绩保存。"""
+        if not moves:
+            return None
+        directory = self._path.parent / REPLAY_DIRNAME
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}.json"
+        temp_path: Path | None = None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(prefix=".replay.", suffix=".tmp", dir=directory)
+            temp_path = Path(temp_name)
+            payload = {"version": REPLAY_VERSION, "difficulty": difficulty,
+                       "moves": [asdict(move) for move in moves]}
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=1)
+            os.replace(temp_path, directory / name)
+            temp_path = None
+            return name
+        except (OSError, TypeError, ValueError):
+            return None
+        finally:
+            if temp_path is not None:
+                with suppress(OSError):
+                    temp_path.unlink()
+
+    def _delete_replay(self, name: str | None) -> None:
+        name = _valid_replay_name(name)
+        if name is None:
+            return
+        with suppress(OSError):
+            (self._path.parent / REPLAY_DIRNAME / name).unlink()
+
     def _prune(self) -> None:
         kept: list[Entry] = []
+        dropped: list[Entry] = []
         for difficulty in DIFFICULTIES:
             group = sorted((e for e in self._entries if e.difficulty == difficulty), key=lambda e: (e.seconds, e.when))
             kept.extend(group[:MAX_ENTRIES_PER_DIFFICULTY])
+            dropped.extend(group[MAX_ENTRIES_PER_DIFFICULTY:])
+        for entry in dropped:  # 被挤出榜单的记录连同回放文件一起清理
+            self._delete_replay(entry.replay)
         self._entries = kept
 
     def top(self, difficulty: str, limit: int = 10) -> list[Entry]:
