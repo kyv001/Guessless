@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from guessless.core.board import *
 from guessless.core.solver.types import *
+from guessless.core.solver.utils import choice_weighted
 
 
 @dataclass # 不是NamedTuple因为不修改地创建很麻烦
@@ -89,10 +90,55 @@ class SolvedComponentResult(NamedTuple):
         return self.table[ROOT_STATE].n_mines_dist
 
     def sample(self, n_mines: int) -> set[Position]:
-        return NotImplemented
+        return self._sample(n_mines, None, None, False)
 
     def sample_conditioned(self, n_mines: int, fixed_position: Position, is_mine: bool) -> set[Position]:
-        return NotImplemented
+        return self._sample(n_mines, fixed_position, is_mine, True)
+
+    def _sample(self, n_mines: int, fixed_position: Position | None, is_mine: bool | None, conditioned: bool) -> set[Position]:
+        if conditioned:
+            assert fixed_position is not None and is_mine is not None # 来让静态分析通过
+            fixed_idx: int | None = self.component.positions.index(fixed_position)
+        else:
+            fixed_idx = -1
+        component_cells: dict[Position, bool | None] = {position: None for position in self.component.positions}
+        active_constraints: list[list[Constraint]] = [[] for _ in self.component.positions]
+        for constraint in self.component.constraints:
+            indexes = [self.component.positions.index(position) for position in constraint.positions]
+            for idx in range(min(indexes), max(indexes) + 1):
+                active_constraints[idx].append(constraint)
+        n_remain = n_mines
+
+        sampled_mines: set[Position] = set()
+        for idx, position in enumerate(component_cells):
+            weights: list[int] = []
+            for option in (False, True):
+                if conditioned and fixed_idx == idx and option != is_mine: # 与要求的条件不符
+                    weights.append(0)
+                    continue
+                component_cells[position] = option
+                constraints_state = tuple(
+                    sum(1 for pos in constraint.positions if component_cells[pos])
+                    for constraint in active_constraints[idx]
+                )
+                state = SolveState(idx, constraints_state)
+                if state not in self.table: # 已知这种状态不成立
+                    weights.append(0)
+                    continue
+                total_solutions = self.table[state].n_mines_dist[n_remain - option]
+                if idx < fixed_idx: # 需要先走向固定状态
+                    mine_solutions: int = (self.table[state].pos_mines_dist
+                        .get(n_remain - option, Distribution())[fixed_idx]) # 若这个格子是/不是雷，目标格可能是雷的解数量
+                    weights.append(mine_solutions if is_mine else total_solutions - mine_solutions) # 根据要求选择必雷/安全的解
+                else:
+                    weights.append(total_solutions)
+
+            selected_option = choice_weighted([False, True], weights)
+            n_remain -= selected_option
+            component_cells[position] = selected_option
+            if selected_option:
+                sampled_mines.add(position)
+        return sampled_mines
 
     def sample_safe_at(self, n_mines: int, position: Position) -> set[Position]:
         return self.sample_conditioned(n_mines, position, False)

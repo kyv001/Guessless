@@ -70,12 +70,12 @@ class Minesweeper:
             return
         if solve_result.must_be_safe: # 有必定安全的地方
             if position in solve_result.must_be_safe:
-                self.flood_by(position, solve_result.sample(safe_positions={position}))
+                self.flood_by(position, solve_result.sample_safe_at(position))
             else: # 那就不准猜
                 self.state = GameState.LOST
         else: # 没有必定安全的地方
             if solve_result.cannot_deter and position in solve_result.cannot_deter: # 还有能猜的地方
-                self.flood_by(position, solve_result.sample(safe_positions={position})) # 那么必须猜中
+                self.flood_by(position, solve_result.sample_safe_at(position)) # 那么必须猜中
         self.last_solve_result = None # 发生了状态改变，使缓存过期
 
     def solve(self) -> SolveResult:

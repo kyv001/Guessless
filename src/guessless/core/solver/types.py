@@ -1,11 +1,11 @@
 # pyright: reportWildcardImportFromLibrary=false
 
-import random
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import NamedTuple, Protocol, Self
 
 from guessless.core.board import *
+from guessless.core.solver.utils import choice_weighted
 
 
 @dataclass
@@ -192,7 +192,7 @@ class SolveResult:
                 if option <= n_remain and (weight := n_solutions * mines_dist_suffix[component_idx + 1][n_remain - option]) > 0:
                     options.append(option)
                     weights.append(weight)
-            selected_option = random.sample(options, k=1, counts=weights)[0]
+            selected_option = choice_weighted(options, weights)
             if conditioned and component_idx == cond_component_idx:
                 if is_mine:
                     mines |= component_result.sample_mine_at(selected_option, fixed_position)
