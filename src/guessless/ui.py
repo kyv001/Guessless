@@ -188,13 +188,25 @@ def constraint_infos(game: Minesweeper, position: Position) -> tuple[ConstraintI
     return tuple(infos)
 
 
+def solution_count(result: SolveResult) -> int:
+    """与已知数字和总雷数一致的盘面数。
+
+    引擎（``guessless.core``）内部的 ``mines_dist_suffix`` 按分量统计解数，
+    但不再单独缓存总数；这里用 ``总雷数 - 分量外的固定雷数`` 作为索引还原。
+    """
+    component_positions = {pos for component_result in result.component_results
+                           for pos in component_result.component.positions}
+    n_fixed_mines = len(result.must_be_mine - component_positions)
+    return result.mines_dist_suffix[0][result.total_mines - n_fixed_mines]
+
+
 def analyse_loss(game: Minesweeper,
                  decision: tuple[Position, SolveResult | None] | None) -> LossAnalysis | None:
     """用引擎记录的决策快照生成复盘数据；快照不完整时返回 None。"""
     if decision is None:
         return None
     position, result = decision
-    if result is None or result.total_valid == 0:
+    if result is None or (solutions := solution_count(result)) == 0:
         return None
     reason = loss_reason(result, position)
     labels = classify_hidden(game, result)
@@ -208,7 +220,7 @@ def analyse_loss(game: Minesweeper,
         safe_count=sum(value == "safe" for value in labels.values()),
         mine_count=sum(value == "mine" for value in labels.values()),
         uncertain_count=sum(value == "uncertain" for value in labels.values()),
-        solutions=result.total_valid,
+        solutions=solutions,
         total_mines=game.n_mines,
         constraints=constraints,
         decisive=decisive,
