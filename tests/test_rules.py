@@ -31,6 +31,7 @@
 """
 
 import random
+from itertools import combinations
 
 import pytest
 
@@ -90,34 +91,46 @@ def unrevealed(game: Minesweeper) -> set[Position]:
     return {pos for pos, cell in game.board.items() if not cell.revealed}
 
 
-def classify(game: Minesweeper, position: Position) -> str:
-    """按定义 2/3/4，只从可行配置（solve().solutions）推导格子类别。
+def feasible_configurations(game: Minesweeper) -> list[set[Position]]:
+    """定义 1：暴力枚举所有与当前局面一致的雷分布。
 
-    不走 SolveResult 里现成的 must_be_*/cannot_deter 字段，避免测试用实现
-    的结论去验证实现本身。
+    这是测试自己的 oracle，不依赖 Solver 的结论。
+    只用于测试里的小棋盘，组合数在可控范围内。
     """
-    result = game.solve()
-    if result is None or not result.solutions:
+    hidden = sorted(unrevealed(game))
+    revealed = [
+        (pos, cell.number)
+        for pos, cell in game.board.items()
+        if cell.revealed
+    ]
+
+    feasible: list[set[Position]] = []
+    for mine_positions in combinations(hidden, game.n_mines):
+        mine_set = set(mine_positions)
+        if all(
+            sum(adj in mine_set for adj in game.enum_adj(pos)) == number
+            for pos, number in revealed
+        ):
+            feasible.append(mine_set)
+    return feasible
+
+
+def classify(game: Minesweeper, position: Position) -> str:
+    """按定义 2/3/4，从暴力枚举的可行配置推导格子类别。
+
+    不走 SolveResult 里的 must_be_*/cannot_deter，避免测试用实现自己的
+    结论去验证实现本身。
+    """
+    feasible = feasible_configurations(game)
+    if not feasible:
         raise AssertionError(f"局面没有可行配置，无法分类 {position}\n{render(game)}")
 
-    # 每个解给出“position 能不能是雷 / 能不能安全”两个谓词，再对解集量化：
-    # 所有解都不允许是雷 → 一定安全；所有解都不允许安全 → 一定危险；否则不一定不安全。
-    # 内陆格是否可安全/可为雷取决于该解还有多少颗未定位的雷，不能只看 mine_positions。
-    inner = inland(game)
+    can_be_mine = any(position in mines for mines in feasible)
+    can_be_safe = any(position not in mines for mines in feasible)
 
-    def can_be_mine(solution) -> bool:
-        return position in solution.mine_positions or (
-            position in inner and solution.n_extra_mines != 0
-        )
-
-    def can_be_safe(solution) -> bool:
-        return position not in solution.mine_positions and (
-            position not in inner or solution.n_extra_mines <= len(inner) - 1
-        )
-
-    if not any(can_be_mine(solution) for solution in result.solutions):
+    if not can_be_mine:
         return MUST_SAFE
-    if not any(can_be_safe(solution) for solution in result.solutions):
+    if not can_be_safe:
         return MUST_MINE
     return UNCERTAIN
 
@@ -365,10 +378,8 @@ def test_rule_2_2_uncertain_inland_cell_is_not_clickable_while_safe_cell_exists(
 def test_definition_1_feasible_configurations() -> None:
     """定义 1：可行配置 = 与当前局面一致的所有雷分布。"""
     game = game_from("# # 1", n_mines=1)
-    result = game.solve()
-    assert result is not None
-    feasible = [(set(solution.mine_positions), solution.n_extra_mines) for solution in result.solutions]
-    assert feasible == [({Position(1, 0)}, 0)], f"可行配置应只有中间一格有雷\n{render(game)}"
+    feasible = feasible_configurations(game)
+    assert feasible == [{Position(1, 0)}], f"可行配置应只有中间一格有雷\n{render(game)}"
 
 
 def test_definitions_2_3_4_classification() -> None:
