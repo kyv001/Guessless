@@ -1,8 +1,7 @@
 # -*- AI Generated -*-
 """Guessless 的 Tk 图形界面。
 
-保持参考实现 (playground/minesweeper_tk.py) 的配色与触摸手感，并补充：
-窗口化默认、实时计时、持久化排行榜、昵称输入、多窗口、响应式布局与成绩回放。
+支持窗口化默认、实时计时、持久化排行榜、昵称输入、多窗口、响应式布局与成绩回放。
 
 关键约束：
 - 引擎的 ``reveal_at`` 在困难棋盘上可能阻塞数秒，因此一律放到 daemon 线程执行，
@@ -44,10 +43,10 @@ else:
 
 type WorkerResult = tuple[int, str, str | None, float | None, object]
 
-# ---- 配色（与参考实现一致） -----------------------------------------
+# ---- 配色 ------------------------------------------------------------
 BG, BAR, CHIP = "#263238", "#1c262b", "#2f3e46"
 HIDDEN, HIDDEN_EDGE = "#90a4ae", "#607d8b"
-REVEALED, GRID, PRESS = "#eceff1", "#b0bec5", "#b0bec5"
+REVEALED, GRID = "#eceff1", "#b0bec5"
 FLAG, MINE, WRONG, MUTED = "#d32f2f", "#212121", "#c62828", "#90a4ae"
 ACCENT, ACCENT_HOVER = "#1565c0", "#1e88e5"
 DANGER, DANGER_HOVER = "#c62828", "#e53935"
@@ -65,10 +64,8 @@ HINT_COLOR, HINT_HOVER = "#ef6c00", "#f57c00"  # 提示生效时的按钮底色
 REASON_TEXT = {
     "must_be_mine": "点到了必雷格",
     "safe_move_exists": "存在安全格，却点了非安全格",
-    "must_guess_frontier": "前沿还有不确定格，却点了内陆格",
 }
 
-LONG_PRESS = 0.45  # 触摸长按判定阈值（秒）
 THINKING = ("·", "··", "···")
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -109,7 +106,7 @@ class LossAnalysis:
     """爆炸瞬间的推理快照，供复盘界面显示。"""
 
     position: Position  # 实际触发爆炸的格子
-    reason: str  # must_be_mine / safe_move_exists / must_guess_frontier / unknown
+    reason: str  # must_be_mine / safe_move_exists / unknown
     labels: dict[Position, str]  # 每个暗格 -> safe / mine / uncertain
     safe_count: int
     mine_count: int
@@ -119,6 +116,7 @@ class LossAnalysis:
     constraints: tuple[ConstraintInfo, ...]
     decisive: tuple[ConstraintInfo, ...]
     highlight: tuple[Position, ...]  # 需要描边的数字格
+    sampled_mines: frozenset[Position]  # 采样出的完整雷局：点击格在其中，且与已知数字一致
 
 
 class AnalysedMinesweeper(Minesweeper):
@@ -148,10 +146,8 @@ def loss_reason(result: SolveResult, position: Position) -> str:
     """复刻 reveal_at 的判定顺序，说明这次点击栽在哪条规则上。"""
     if position in set(result.must_be_mine):
         return "must_be_mine"
-    if result.must_be_safe:
-        return "unknown" if position in set(result.must_be_safe) else "safe_move_exists"
-    if result.cannot_deter and position not in set(result.cannot_deter):
-        return "must_guess_frontier"
+    if result.must_be_safe and position not in set(result.must_be_safe):
+        return "safe_move_exists"
     return "unknown"
 
 
@@ -200,6 +196,26 @@ def solution_count(result: SolveResult) -> int:
     return result.mines_dist_suffix[0][result.total_mines - n_fixed_mines]
 
 
+def sample_losing_world(result: SolveResult, position: Position) -> frozenset[Position]:
+    """采样一个让这次点击确实踩雷的完整雷局。
+
+    引擎对“猜”的点击总是重采一个让点击格安全的盘面，所以正常落子不会炸；
+    判负只来自点到必雷格，或“有安全格时点了非安全格”的违规则点击。后者
+    的点击格只是不确定，并非每个相容盘面里都是雷。复盘需要的是其中一个
+    “点击格确实是雷”的见证盘面：把它落实下来，爆炸格才名副其实。
+
+    采样失败（理论上不该发生）时返回空集合，复盘退回原来的分类着色。
+    """
+    try:
+        mines = result.sample_mine_at(position)
+    except Exception:
+        traceback.print_exc()
+        return frozenset()
+    if position not in mines or len(mines) != result.total_mines:
+        return frozenset()
+    return frozenset(mines)
+
+
 def analyse_loss(game: Minesweeper,
                  decision: tuple[Position, SolveResult | None] | None) -> LossAnalysis | None:
     """用引擎记录的决策快照生成复盘数据；快照不完整时返回 None。"""
@@ -225,6 +241,7 @@ def analyse_loss(game: Minesweeper,
         constraints=constraints,
         decisive=decisive,
         highlight=tuple(info.position for info in highlight),
+        sampled_mines=sample_losing_world(result, position),
     )
 
 
@@ -247,8 +264,6 @@ def describe_loss(analysis: LossAnalysis) -> tuple[str, str]:
             limit = "限制：由总雷数决定"
     elif analysis.reason == "safe_move_exists":
         limit = f"规则：有安全格时必须点安全格（当时 {analysis.safe_count} 个）"
-    elif analysis.reason == "must_guess_frontier":
-        limit = "规则：前沿还有不确定格时，只能在前沿猜"
     else:
         limit = "限制：未知"
     return reason, limit
@@ -366,9 +381,8 @@ class GuesslessApp:
         self.time_penalty = 0.0
         self._revealed_before = 0
         self.epoch = self._cell = self._ox = self._oy = 0
-        self._press_active = self._chip_error = self._pending_redraw = False
-        self._press_cell: Position | None = None
-        self._press_time = self._thinking_index = 0.0
+        self._chip_error = self._pending_redraw = False
+        self._thinking_index = 0.0
         self._active_click: Position | None = None
         self._active_action = "dig"  # 当前点击是 dig 还是 chord
         self._prefetching = False  # 后台是否正在为下一次点击预求解
@@ -466,7 +480,6 @@ class GuesslessApp:
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, cursor="hand2")
         self.canvas.grid(row=1, column=0, sticky="nsew")
         self.canvas.bind("<ButtonPress-1>", self._on_press)
-        self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Button-3>", self._on_right_click)
         if sys.platform == "darwin":
             self.canvas.bind("<Button-2>", self._on_right_click)
@@ -545,8 +558,7 @@ class GuesslessApp:
         self.hint_btn.config(bg=NEUTRAL, activebackground=NEUTRAL_HOVER)
         self._set_why_visible(False)
         self.mines_value.config(fg="white")
-        self._chip_error = self.flag_mode = self._press_active = self._pending_redraw = False
-        self._press_cell = None
+        self._chip_error = self.flag_mode = self._pending_redraw = False
         self._persist_name()
         self._update_title()
         self._update_difficulty_buttons()
@@ -855,6 +867,7 @@ class GuesslessApp:
 
     # ---- 棋盘输入 ----------------------------------------------------
     def _on_press(self, event: tk.Event) -> None:
+        """按下即落子：不等松开，触摸手感更直接。"""
         self._focus_board()  # 点击棋盘后快捷键重新生效（Entry 会因此落焦存储昵称）
         if self._card_visible:
             self._card_visible = False  # 先收起复盘卡片，方便查看棋盘标记
@@ -862,24 +875,16 @@ class GuesslessApp:
             return
         if self.busy or self.over:
             return
-        self._press_cell = self._cell_at(event.x, event.y)
-        self._press_time = time.monotonic()
-        self._press_active = self._press_cell is not None
-        if self._press_active:
-            self._redraw()
-
-    def _on_release(self, event: tk.Event) -> None:
         cell = self._cell_at(event.x, event.y)
-        pressed, duration = self._press_cell, time.monotonic() - self._press_time
-        self._press_cell, self._press_active = None, False
-        if not self.busy and not self.over and pressed is not None and cell == pressed:
-            if duration >= LONG_PRESS or self.flag_mode:
-                self._flag(cell)
-            else:
-                self._dig(cell)
-        self._redraw()
+        if cell is None:
+            return
+        if self.flag_mode:
+            self._flag(cell)
+        else:
+            self._dig(cell)
 
     def _on_right_click(self, event: tk.Event) -> None:
+        """右键插旗；Windows 触摸的长按也会被系统翻译成右键。"""
         if self._card_visible:
             self._card_visible = False
             self._redraw()
@@ -966,7 +971,6 @@ class GuesslessApp:
         x0, y0 = self._ox + position.x * cell, self._oy + position.y * cell
         x1, y1 = x0 + cell, y0 + cell
         edge = max(1, self._px(2))
-        pressed = self._press_active and self._press_cell == position
         label = ""
         fill, outline = HIDDEN, HIDDEN_EDGE
         if not state.revealed:
@@ -989,10 +993,14 @@ class GuesslessApp:
             self.canvas.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline, width=edge)
             self._draw_flag(x0, y0, cell, color=MINE if label else FLAG)
         else:
-            self.canvas.create_rectangle(x0, y0, x1, y1, fill=PRESS if pressed else fill,
+            self.canvas.create_rectangle(x0, y0, x1, y1, fill=fill,
                                          outline=outline, width=edge)
-        if pressed and state.revealed:
-            self.canvas.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline=ACCENT, width=edge)
+        if (not state.revealed and self.lost and self.analysis is not None
+                and position in self.analysis.sampled_mines
+                and position != self.lost_cell and not state.flagged):
+            # 采样雷局里的雷：红格本来就是必雷，这里补上其余雷位，
+            # 让复盘显示一份与数字一致、且点击格确实是雷的完整盘面。
+            self._draw_mine(x0, y0, cell, color=MINE)
 
     def _draw_analysis_highlights(self) -> None:
         """给推出爆炸结论的数字格描边，方便对照卡片上的坐标。"""
@@ -1651,8 +1659,6 @@ class ReplayDialog(tk.Toplevel):
         self._step_label = tk.Label(right, text="", font=(app.mono_family, 9, "bold"),
                                     fg="#cfd8dc", bg=BAR, anchor="e")
         self._step_label.pack(anchor="e")
-        tk.Label(right, text="real-time · Space play/pause · ←/→ step · Esc close",
-                 font=(app.ui_family, 8), fg=MUTED, bg=BAR, anchor="e").pack(anchor="e")
 
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
         self.canvas.pack(side="top", fill="both", expand=True)
